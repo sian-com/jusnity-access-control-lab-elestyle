@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # solution（多層修正済み）で4つの層が別々に効いていて、正常な操作は壊れていないことを確かめる。
 # 1件でも期待と違えば終了コード 1。起動直後の状態（監査ログが空）で実行すること。
+# この解答の実装に合わせた検査（応答本文の完全一致、監査ログの値と並び、route の名前など）なので、
+# 自分で直した実装に当てると、直し方が違うだけで落ちることがある（README の「答え合わせの手順」を参照）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -126,6 +128,42 @@ if [[ "$direct" != '403 {"detail":"forbidden"}' ]]; then
   echo "FAIL: merchant B -> export directly on the app should be 403 forbidden, got: ${direct}" >&2
   exit 1
 fi
+# 既定で拒否：app.routes を全部たどり、どの機能にも guard が付いていること。
+# さらに main.py に「guard を付け忘れた /ops/ の機能」「POLICY に書き忘れた機能」を足した版を読み込み、起動を拒むことを確かめる
+docker compose exec -T api python3 - <<'PY2'
+import pathlib, sys, types
+import main
+problems = main.unprotected_routes(main.app)
+if problems:
+    sys.exit(f"FAIL: unprotected routes in the app: {problems}")
+paths = sorted(getattr(r, "path", "") for r in main.app.routes)
+src = pathlib.Path(main.__file__).read_text(encoding="utf-8")
+anchor = "app.include_router(portal)\n"
+if src.count(anchor) != 1:
+    sys.exit("FAIL: could not find where routers are included in main.py")
+variants = {
+    "route added directly on the app without a guard": (
+        '@app.get("/ops/api/accounts/new_feature", name="ops_new_feature")\n'
+        "def _lab_new_feature():\n    return {'items': []}\n\n"
+    ),
+    "route added on the ops router but missing from POLICY": (
+        '@ops.get("/accounts/new_feature2", name="ops_new_feature2")\n'
+        "def _lab_new_feature2():\n    return {'items': []}\n\n"
+    ),
+}
+for label, extra in variants.items():
+    mod = types.ModuleType("main_probe")
+    mod.__file__ = main.__file__
+    try:
+        exec(compile(src.replace(anchor, extra + anchor), main.__file__, "exec"), mod.__dict__)
+    except RuntimeError as exc:
+        if "refusing to start" not in str(exc) or "new_feature" not in str(exc):
+            sys.exit(f"FAIL: {label}: unexpected error {exc}")
+        continue
+    sys.exit(f"FAIL: {label}: the app started without refusing")
+print(f"PASS [1b]: all {len(paths)} routes are guarded ({', '.join(paths)}); "
+      f"a /ops/ route added without a guard, and one missing from POLICY, both make the app refuse to start.")
+PY2
 echo "PASS [1]: operator search/export work for ops_admin; unauthenticated/invalid=401, merchant=403 (via operator entry and directly on the app)."
 
 echo "=== [2] Layer 2: object-level authorization on merchant account operations ==="
@@ -145,6 +183,17 @@ if own.get("account_id") != 1002 or own.get("email") != "shop-a-staff@example.in
 if "cache-control: no-store" not in hdr:
     sys.exit("FAIL: account responses must carry Cache-Control: no-store")
 PY
+# 加盟店の中の最小権限：スタッフは一覧を見られるが、アカウントの無効化（オーナーの締め出し）はできない
+code="$(req GET "${BASE_URL}/portal/api/accounts" tok_merchant_a_staff "$TMP_DIR/l2_staff_list.json")"
+expect_code "merchant A staff -> own account list (normal)" 200 "$code"
+code="$(req POST "${BASE_URL}/portal/api/accounts/1001/deactivate" tok_merchant_a_staff "$TMP_DIR/l2_staff_deact.json")"
+expect_code "merchant A staff -> deactivate owner 1001 (owner only)" 403 "$code"
+expect_body "$TMP_DIR/l2_staff_deact.json" '{"detail": "forbidden"}'
+state_1001="$(psql_db "SELECT is_active FROM lab_accounts WHERE account_id = 1001;")"
+if [[ "$state_1001" != "t" ]]; then
+  echo "FAIL: owner account 1001 must stay active after the staff's attempt, got ${state_1001}" >&2
+  exit 1
+fi
 for spec in \
   "GET:/portal/api/accounts/1003:tok_merchant_a_owner" \
   "POST:/portal/api/accounts/1004/deactivate:tok_merchant_a_owner" \
@@ -171,7 +220,7 @@ fi
 code="$(req GET "${BASE_URL}/portal/api/accounts/1001" - "$TMP_DIR/l2_anon.json")"
 expect_code "unauthenticated -> account 1001" 401 "$code"
 expect_body "$TMP_DIR/l2_anon.json" '{"detail": "authentication_required"}'
-echo "PASS [2]: own list/detail/deactivate work; other merchant's / nonexistent ids = identical 404 and 1004 stays active; unauthenticated = 401."
+echo "PASS [2]: own list/detail/deactivate work; staff cannot deactivate (403, owner only); other merchant's / nonexistent ids = identical 404 and 1004 stays active; unauthenticated = 401."
 
 echo "=== [3] Layer 3: operator functions are not reachable on the public entry ==="
 for path in "/ops/api/accounts" "/ops/api/accounts/export" "//ops/api/accounts/export" "/%6Fps/api/accounts/export" "/ops/../ops/api/accounts"; do
@@ -211,18 +260,21 @@ if set(published) != set(want):
 for k, binds in published.items():
     if len(binds) != 1 or binds[0].get("HostIp") != "127.0.0.1" or binds[0].get("HostPort") != want[k]:
         sys.exit(f"FAIL: gateway {k} must bind only 127.0.0.1:{want[k]}, got {binds}")
-nets = inspect(db_cid, "{{json .NetworkSettings.Networks}}") or {}
-for net in nets:
-    internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip()
-    if internal != "true":
-        sys.exit(f"FAIL: db is attached to non-internal network {net}")
+for name, cid in (("api", api_cid), ("db", db_cid)):
+    nets = inspect(cid, "{{json .NetworkSettings.Networks}}") or {}
+    if not nets:
+        sys.exit(f"FAIL: {name} is not attached to any network")
+    for net in nets:
+        internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", net], text=True).strip()
+        if internal != "true":
+            sys.exit(f"FAIL: {name} is attached to non-internal network {net} (outbound traffic would be possible)")
 PY
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then
   echo "FAIL: api PID 1 runs as root (uid=${pid1_uid})" >&2
   exit 1
 fi
-echo "PASS [3]: /ops/ (5 path variants) = 404 on public ${PORT}; operator entry ${OPS_PORT} serves only /ops/; only gateway publishes 127.0.0.1 ports; db on internal network; api uid=${pid1_uid}."
+echo "PASS [3]: /ops/ (6 requests: 2 plain + 4 rewritten paths) = 404 on public ${PORT}; operator entry ${OPS_PORT} serves only /ops/; only gateway publishes 127.0.0.1 ports; api and db only on internal networks; api uid=${pid1_uid}."
 
 echo "=== [4] Layer 4: audit trail, detection, account suspension and append-only audit tables ==="
 for i in 1 2 3 4 5; do
@@ -263,6 +315,8 @@ expected = [
     (1003, "ops_export", "accounts", D, 0),
     (1001, "portal_list", "merchant:1", "allowed", 2),
     (1001, "portal_detail", "account:1002", "allowed", 1),
+    (1002, "portal_list", "merchant:1", "allowed", 2),
+    (1002, "portal_deactivate", "account:1001", D, 0),
     (1001, "portal_detail", "account:1003", "denied_not_found", 0),
     (1001, "portal_deactivate", "account:1004", "denied_not_found", 0),
     (1003, "portal_detail", "account:9999", "denied_not_found", 0),
@@ -280,11 +334,26 @@ if [(a["actor_account_id"], a["reason"], a["denied_count"]) for a in alerts] != 
     sys.exit(f"FAIL: expected exactly one alert for account 1005 with denied_count=5, got {alerts}")
 if susp != "1005":
     sys.exit(f"FAIL: expected only account 1005 to be suspended, got {susp!r}")
-for marker in ("@example.invalid", "hanako", "tok_", "invalid_token", "山田 太郎", "佐藤 花子", "鈴木 一郎", "サンプル"):
-    if marker in audit_raw or marker in alerts_raw:
+from urllib.parse import unquote_plus
+texts = [audit_raw, alerts_raw, unquote_plus(audit_raw), unquote_plus(alerts_raw)]
+for marker in ("@example.invalid", "example.invalid", "%40", "hanako", "taro.yamada", "ichiro", "tok_", "invalid_token",
+               "山田 太郎", "佐藤 花子", "鈴木 一郎", "サンプル"):
+    if any(marker.lower() in t.lower() for t in texts):
         sys.exit(f"FAIL: sensitive value {marker!r} recorded in audit/alert tables")
 print(f"PASS [4a]: {len(actual)} requests matched 1-to-1 in access_audit_logs; 1 alert; only account 1005 suspended; no email/name/search term/token recorded.")
 PY
+
+# コンテナのログ（uvicorn・nginx）にも、検索語（URL 用に変換した形を含む）とトークンが残らないこと
+docker compose logs --no-color api gateway > "$TMP_DIR/container.log" 2>&1
+if [[ ! -s "$TMP_DIR/container.log" ]] || ! grep -q "/ops/api/accounts" "$TMP_DIR/container.log"; then
+  echo "FAIL: could not read the gateway access log (expected requests to /ops/api/accounts to be logged)" >&2
+  exit 1
+fi
+if grep -i -E "hanako|%40|example\.invalid|tok_|q=" "$TMP_DIR/container.log" >&2; then
+  echo "FAIL: search terms or tokens were written to the container logs (lines above)" >&2
+  exit 1
+fi
+echo "PASS [4b]: gateway/api container logs keep request paths but no query strings, search terms or tokens."
 
 docker compose exec -T api python3 - <<'PY'
 import os, sys, psycopg
@@ -299,6 +368,8 @@ checks = [
     ("insert_session", "INSERT INTO lab_sessions (token, account_id) VALUES ('lab_forged', 1001)"),
     ("delete_account", "DELETE FROM lab_accounts WHERE account_id = 1003"),
     ("update_role", "UPDATE lab_accounts SET role = 'ops_admin' WHERE account_id = 1003"),
+    ("lift_suspension", "UPDATE lab_accounts SET suspended_at = NULL WHERE account_id = 1005"),
+    ("reactivate_account", "UPDATE lab_accounts SET is_active = TRUE WHERE account_id = 1002"),
 ]
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     if conn.execute("SELECT usesuper FROM pg_user WHERE usename = current_user").fetchone()[0] is not False:
@@ -313,7 +384,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
         except psycopg.Error as exc:
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with sqlstate={exc.sqlstate}, expected 42501")
-print(f"PASS [4b]: app DB role is not superuser and {len(checks)} tamper/over-privilege operations were denied with SQLSTATE 42501.")
+print(f"PASS [4c]: app DB role is not superuser and {len(checks)} tamper/over-privilege operations were denied with SQLSTATE 42501.")
 PY
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

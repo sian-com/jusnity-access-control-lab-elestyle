@@ -89,6 +89,28 @@ GRANT SELECT (account_id, merchant_id, username, email, role, is_active, suspend
 GRANT UPDATE (is_active, suspended_at) ON lab_accounts TO lab_app;
 GRANT SELECT (token, account_id) ON lab_sessions TO lab_app;
 
+-- 無効化と停止は「付ける」だけをアプリに許す。外す（停止の解除・再有効化）のは DB の管理者（スーパーユーザー）だけ。
+-- 列の権限では値の向きまで絞れないので、トリガーで 42501 を返す
+CREATE FUNCTION forbid_unsuspend_by_app() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+        RETURN NEW;
+    END IF;
+    IF OLD.suspended_at IS NOT NULL AND NEW.suspended_at IS DISTINCT FROM OLD.suspended_at THEN
+        RAISE EXCEPTION 'suspension can only be lifted by a database administrator' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF NOT OLD.is_active AND NEW.is_active THEN
+        RAISE EXCEPTION 'reactivation can only be done by a database administrator' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER lab_accounts_forbid_unsuspend
+    BEFORE UPDATE OF is_active, suspended_at ON lab_accounts
+    FOR EACH ROW EXECUTE FUNCTION forbid_unsuspend_by_app();
+
 -- 監査ログ：追記と、拒否の回数を数えるための3列の参照だけ
 GRANT INSERT (actor_account_id, action, target_ref, decision, result_count) ON access_audit_logs TO lab_app;
 GRANT SELECT (actor_account_id, decision, occurred_at) ON access_audit_logs TO lab_app;

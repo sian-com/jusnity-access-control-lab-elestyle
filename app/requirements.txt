@@ -1,4 +1,15 @@
+# 直接の依存
 fastapi==0.115.12
 pydantic==2.10.6
 uvicorn==0.34.0
 psycopg[binary]==3.2.6
+# 間接の依存（pip freeze で固定。版を上げるときは一緒に見直す）
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.21
+psycopg-binary==3.2.6
+pydantic_core==2.27.2
+starlette==0.46.2
+typing_extensions==4.16.0
