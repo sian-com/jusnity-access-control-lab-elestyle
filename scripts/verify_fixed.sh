@@ -129,9 +129,10 @@ if [[ "$direct" != '403 {"detail":"forbidden"}' ]]; then
   exit 1
 fi
 # 既定で拒否：app.routes を全部たどり、どの機能にも guard が付いていること。
-# さらに main.py に「guard を付け忘れた /ops/ の機能」「POLICY に書き忘れた機能」を足した版を読み込み、起動を拒むことを確かめる
+# さらに main.py に「guard を付け忘れた /ops/ の機能」「POLICY に書き忘れた機能」「ファイルの最後に足した機能」を足した版を
+# api コンテナの中で uvicorn から実際に起動し、起動を拒む（終了コード 3）ことを確かめる。元のままの版は起動することも確かめる
 docker compose exec -T api python3 - <<'PY2'
-import pathlib, sys, types
+import pathlib, subprocess, sys, tempfile, time
 import main
 problems = main.unprotected_routes(main.app)
 if problems:
@@ -142,27 +143,55 @@ anchor = "app.include_router(portal)\n"
 if src.count(anchor) != 1:
     sys.exit("FAIL: could not find where routers are included in main.py")
 variants = {
-    "route added directly on the app without a guard": (
+    "route added directly on the app without a guard": src.replace(anchor,
         '@app.get("/ops/api/accounts/new_feature", name="ops_new_feature")\n'
-        "def _lab_new_feature():\n    return {'items': []}\n\n"
-    ),
-    "route added on the ops router but missing from POLICY": (
+        "def _lab_new_feature():\n    return {'items': []}\n\n" + anchor),
+    "route added on the ops router but missing from POLICY": src.replace(anchor,
         '@ops.get("/accounts/new_feature2", name="ops_new_feature2")\n'
-        "def _lab_new_feature2():\n    return {'items': []}\n\n"
-    ),
+        "def _lab_new_feature2():\n    return {'items': []}\n\n" + anchor),
+    "route added at the very end of main.py without a guard": src +
+        '\n\n@app.get("/ops/api/accounts/new_feature3", name="ops_new_feature3")\n'
+        "def _lab_new_feature3():\n    return {'items': []}\n",
 }
-for label, extra in variants.items():
-    mod = types.ModuleType("main_probe")
-    mod.__file__ = main.__file__
+
+
+def start(code: str, port: int):
+    d = tempfile.mkdtemp(dir="/tmp")
+    pathlib.Path(d, "main.py").write_text(code, encoding="utf-8")
+    log = pathlib.Path(d, "uvicorn.log")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "main:app", "--app-dir", d, "--host", "127.0.0.1", "--port", str(port),
+         "--no-access-log", "--lifespan", "on"],
+        stdout=log.open("w"), stderr=subprocess.STDOUT)
+    return proc, log
+
+
+for i, (label, code) in enumerate(variants.items()):
+    proc, log = start(code, 8091 + i)
     try:
-        exec(compile(src.replace(anchor, extra + anchor), main.__file__, "exec"), mod.__dict__)
-    except RuntimeError as exc:
-        if "refusing to start" not in str(exc) or "new_feature" not in str(exc):
-            sys.exit(f"FAIL: {label}: unexpected error {exc}")
-        continue
-    sys.exit(f"FAIL: {label}: the app started without refusing")
-print(f"PASS [1b]: all {len(paths)} routes are guarded ({', '.join(paths)}); "
-      f"a /ops/ route added without a guard, and one missing from POLICY, both make the app refuse to start.")
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+        sys.exit(f"FAIL: {label}: uvicorn kept running instead of refusing to start")
+    out = log.read_text(encoding="utf-8", errors="replace")
+    if proc.returncode != 3 or "refusing to start" not in out or "new_feature" not in out:
+        sys.exit(f"FAIL: {label}: expected uvicorn to refuse to start (exit 3), got rc={proc.returncode}: {out[-400:]}")
+
+# 対照：元のままの main.py は、同じ方法で起動できる（上の失敗が起動の仕方のせいではないこと）
+proc, log = start(src, 8099)
+started, deadline = False, time.time() + 30
+while time.time() < deadline and proc.poll() is None:
+    if "Application startup complete" in log.read_text(encoding="utf-8", errors="replace"):
+        started = True
+        break
+    time.sleep(0.2)
+proc.terminate()
+proc.wait(timeout=10)
+if not started:
+    sys.exit(f"FAIL: the unmodified main.py did not start under uvicorn: {log.read_text(encoding='utf-8', errors='replace')[-400:]}")
+print(f"PASS [1b]: all {len(paths)} routes are guarded ({', '.join(paths)}); uvicorn refuses to start (exit 3) when a /ops/ route "
+      f"is added without a guard, missing from POLICY, or appended at the end of main.py; the unmodified app starts.")
 PY2
 echo "PASS [1]: operator search/export work for ops_admin; unauthenticated/invalid=401, merchant=403 (via operator entry and directly on the app)."
 
@@ -386,5 +415,38 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 sys.exit(f"FAIL: {label} failed with sqlstate={exc.sqlstate}, expected 42501")
 print(f"PASS [4c]: app DB role is not superuser and {len(checks)} tamper/over-privilege operations were denied with SQLSTATE 42501.")
 PY
+
+# 同時に送った拒否でも、5回目の拒否で止まること（数える処理がアカウントごとに直列になっていること）。
+# 加盟店B（1003）がここまでに受けた拒否の数を DB から数え、残りの回数をちょうど同時に送る
+prior="$(psql_db "SELECT count(*) FROM access_audit_logs WHERE actor_account_id = 1003 AND decision IN ('denied_forbidden', 'denied_not_found');")"
+python3 - "$OPS_URL" "$prior" <<'PY'
+import sys, threading, urllib.error, urllib.request
+ops_url, prior = sys.argv[1], int(sys.argv[2])
+n = 5 - prior
+if not 2 <= n <= 5:
+    sys.exit(f"FAIL: unexpected number of earlier denials for account 1003: {prior}")
+barrier, codes = threading.Barrier(n), []
+def hit():
+    req = urllib.request.Request(ops_url + "/ops/api/accounts", headers={"Authorization": "Bearer tok_merchant_b_owner"})
+    barrier.wait()
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            codes.append(r.status)
+    except urllib.error.HTTPError as e:
+        codes.append(e.code)
+threads = [threading.Thread(target=hit) for _ in range(n)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+if sorted(codes) != [403] * n:
+    sys.exit(f"FAIL: concurrent denied requests from account 1003 should all be 403, got {codes}")
+PY
+state_1003="$(psql_db "SELECT (suspended_at IS NOT NULL)::text || ':' || coalesce((SELECT string_agg(denied_count::text, ',') FROM security_alerts WHERE actor_account_id = 1003), 'none') FROM lab_accounts WHERE account_id = 1003;")"
+if [[ "$state_1003" != "true:5" ]]; then
+  echo "FAIL: account 1003 should be suspended with exactly one alert (denied_count=5) right after ${prior}+$((5 - prior)) denials sent concurrently, got ${state_1003}" >&2
+  exit 1
+fi
+echo "PASS [4d]: $((5 - prior)) denied requests sent at the same time still suspend account 1003 at exactly the 5th denial (one alert, denied_count=5)."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

@@ -1,5 +1,6 @@
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import psycopg
@@ -17,7 +18,18 @@ DENY_WINDOW_MINUTES = 10
 COUNTED_DENIALS = ["denied_forbidden", "denied_not_found"]
 
 logger = logging.getLogger("lab_app")
-app = FastAPI(title="Merchant Console Demo", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    # 既定で拒否：起動するときに app.routes を全部たどる（ファイルのどこで機能を足しても、ここで検査される）
+    problems = unprotected_routes(application)
+    if problems:
+        raise RuntimeError("refusing to start: unprotected routes: " + "; ".join(problems))
+    yield
+
+
+app = FastAPI(title="Merchant Console Demo", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 @app.exception_handler(psycopg.Error)
@@ -51,6 +63,10 @@ def db_conn():
 
 def record_audit(conn, actor_id: Optional[int], action: str, target_ref: str, decision: str, result_count: int = 0) -> None:
     with conn.cursor() as cur:
+        if actor_id is not None and decision in COUNTED_DENIALS:
+            # 同じアカウントの拒否を数える処理を、アカウントごとに直列にする（同時に来た要求でも5回目で止める）。
+            # ロックはこのトランザクションの確定（下の commit）で外れる
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (actor_id,))
         cur.execute(
             """
             INSERT INTO access_audit_logs (actor_account_id, action, target_ref, decision, result_count)
@@ -296,7 +312,7 @@ app.include_router(ops)
 
 
 # ---------------------------------------------------------------------------
-# 既定で拒否：すべての機能に guard が付いているかを、起動時に app.routes から確かめる
+# 既定で拒否：すべての機能に guard が付いているかを、起動時（lifespan）に app.routes から確かめる
 # ---------------------------------------------------------------------------
 
 AREA_GUARDS = {"/ops/": ops_guard, "/portal/": portal_guard}
@@ -322,7 +338,3 @@ def unprotected_routes(application: FastAPI) -> list[str]:
             problems.append(f"{path}: route name {route.name!r} is not in POLICY")
     return problems
 
-
-_problems = unprotected_routes(app)
-if _problems:
-    raise RuntimeError("refusing to start: unprotected routes: " + "; ".join(_problems))
