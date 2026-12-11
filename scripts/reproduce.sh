@@ -48,12 +48,13 @@ if [[ "$ready_ok" -ne 1 ]]; then
 fi
 
 echo "=== [1] Function-level authorization: a merchant account calls the operator export function ==="
+# 攻撃を先に確かめる（solution に当てたとき、対照ではなく攻撃の行で落ちるように）
+code="$(req GET "${BASE_URL}/ops/api/accounts/export" tok_merchant_b_owner "$TMP_DIR/export_b.json")"
+expect_code "merchant B -> operator export" 200 "$code"
 code="$(req GET "${BASE_URL}/ops/api/accounts" tok_merchant_b_owner "$TMP_DIR/search_b.json")"
 expect_code "merchant B -> operator search (control: this function IS restricted)" 403 "$code"
 code="$(req GET "${BASE_URL}/ops/api/accounts/export" - "$TMP_DIR/export_anon.json")"
 expect_code "unauthenticated -> operator export (control: login is still required)" 401 "$code"
-code="$(req GET "${BASE_URL}/ops/api/accounts/export" tok_merchant_b_owner "$TMP_DIR/export_b.json")"
-expect_code "merchant B -> operator export" 200 "$code"
 python3 - "$TMP_DIR/export_b.json" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))

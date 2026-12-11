@@ -10,9 +10,9 @@ CREATE TABLE lab_merchants (
 );
 
 INSERT INTO lab_merchants (merchant_id, merchant_name, address, phone) VALUES
-    (1, '架空加盟店A サンプル商店', '東京都サンプル区一丁目1-1', '090-0000-0011'),
-    (2, '架空加盟店B サンプル食堂', '東京都サンプル区二丁目2-2', '090-0000-0012'),
-    (3, '架空加盟店C サンプル書房', '東京都サンプル区三丁目3-3', '090-0000-0013');
+    (1, '架空加盟店A サンプル商店', '東京都サンプル区一丁目1-1', '000-0000-0011'),
+    (2, '架空加盟店B サンプル食堂', '東京都サンプル区二丁目2-2', '000-0000-0012'),
+    (3, '架空加盟店C サンプル書房', '東京都サンプル区三丁目3-3', '000-0000-0013');
 
 -- 管理画面のアカウント（account_id がシステム内部識別子。username には氏名や店舗名が入ることがある）
 CREATE TABLE lab_accounts (
@@ -42,6 +42,7 @@ CREATE TABLE lab_sessions (
 
 INSERT INTO lab_sessions (token, account_id) VALUES
     ('tok_merchant_a_owner', 1001),
+    ('tok_merchant_a_staff', 1002),
     ('tok_merchant_b_owner', 1003),
     ('tok_merchant_c_owner', 1005),
     ('tok_ops_admin', 9001);
